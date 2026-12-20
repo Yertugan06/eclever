@@ -27,7 +27,7 @@ def conn():
 def test_publish_is_atomic_and_immutable(conn):
     manifest = json.loads(FIXTURE.read_text(encoding="utf-8"))
     before = conn.execute("SELECT count(*) FROM content.version").fetchone()[0]
-    version_id = publish(conn, manifest)
+    version_id = publish(conn, manifest, "a" * 40, 1)
     assert conn.execute(
         "SELECT published_at IS NOT NULL FROM content.version WHERE id = %s", (version_id,)
     ).fetchone()[0]
@@ -39,8 +39,9 @@ def test_publish_is_atomic_and_immutable(conn):
         "SELECT manifest FROM content.version WHERE id = %s", (version_id,)
     ).fetchone()[0]
     later_manifest = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    later_manifest["manifest_version"] = "phase1-starter-2026-12-21"
     later_manifest["sections"][0]["title_ru"] = "Обновлённый раздел"
-    later_id = publish(conn, later_manifest)
+    later_id = publish(conn, later_manifest, "b" * 40, 2)
     assert later_id > version_id
     assert conn.execute(
         "SELECT manifest FROM content.version WHERE id = %s", (version_id,)
@@ -61,7 +62,7 @@ def test_publish_is_atomic_and_immutable(conn):
 
     manifest["sections"][0]["skills"][0]["worked_example"] = None
     with pytest.raises(ValueError):
-        publish(conn, manifest)
+        publish(conn, manifest, "c" * 40, 3)
     assert conn.execute("SELECT count(*) FROM content.version").fetchone()[0] == before + 2
 
 

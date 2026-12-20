@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS identity.account (
 
 CREATE TABLE IF NOT EXISTS content.version (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    manifest_version text NOT NULL UNIQUE,
+    source_commit char(40) NOT NULL CHECK (source_commit ~ '^[0-9a-f]{40}$'),
+    approval_pr integer NOT NULL CHECK (approval_pr > 0),
     digest_sha256 char(64) NOT NULL,
     manifest jsonb NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
@@ -88,7 +91,9 @@ BEGIN
         RAISE EXCEPTION 'published content versions cannot be deleted';
     END IF;
     IF OLD.published_at IS NOT NULL OR NEW.published_at IS NULL
-       OR NEW.id <> OLD.id OR NEW.digest_sha256 <> OLD.digest_sha256
+       OR NEW.id <> OLD.id OR NEW.manifest_version <> OLD.manifest_version
+       OR NEW.source_commit <> OLD.source_commit OR NEW.approval_pr <> OLD.approval_pr
+       OR NEW.digest_sha256 <> OLD.digest_sha256
        OR NEW.manifest <> OLD.manifest OR NEW.created_at <> OLD.created_at THEN
         RAISE EXCEPTION 'content version is immutable';
     END IF;

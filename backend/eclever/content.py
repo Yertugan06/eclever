@@ -48,6 +48,7 @@ def validate_manifest(value: Any) -> dict[str, Any]:
     separate from this Phase 1 publication path.
     """
     manifest = _object(value, "manifest")
+    _key(manifest.get("manifest_version"), "manifest_version")
     sections = _list(manifest.get("sections"), "sections")
     section_keys: set[str] = set()
     skill_keys: set[str] = set()
@@ -96,6 +97,7 @@ def validate_manifest(value: Any) -> dict[str, Any]:
                 if type(exercise.get("difficulty")) is not int or exercise["difficulty"] not in (1, 2, 3):
                     raise ContentError(f"exercise {exercise_key}.difficulty must be 1, 2 or 3")
                 _text(exercise.get("prompt_ru"), f"exercise {exercise_key}.prompt_ru")
+                _text(exercise.get("fallback_hint_ru"), f"exercise {exercise_key}.fallback_hint_ru")
                 if kind == "predict":
                     seen_predict = True
                     _text(exercise.get("starter_code"), f"exercise {exercise_key}.starter_code")

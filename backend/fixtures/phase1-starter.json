@@ -1,4 +1,5 @@
 {
+  "manifest_version": "phase1-starter-2026-12-20",
   "sections": [
     {
       "key": "python-output",
@@ -21,6 +22,7 @@
               "kind": "predict",
               "difficulty": 1,
               "prompt_ru": "Какой текст выведет программа?",
+              "fallback_hint_ru": "Посмотри на текст внутри кавычек в вызове print.",
               "starter_code": "print('Привет!')\n",
               "expected_output": "Привет!\n"
             },
@@ -29,6 +31,7 @@
               "kind": "write",
               "difficulty": 1,
               "prompt_ru": "Прочитай строку и выведи её без изменений.",
+              "fallback_hint_ru": "Функция input читает строку, а print выводит её.",
               "starter_code": "",
               "reference_solution": "print(input())\n",
               "test_cases": [

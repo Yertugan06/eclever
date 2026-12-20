@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import subprocess
 
 from argon2 import PasswordHasher
 import psycopg
@@ -37,12 +38,15 @@ def migrate(conn: psycopg.Connection) -> None:
             conn.execute("INSERT INTO public.schema_migration (version) VALUES (1)")
 
 
-def publish(conn: psycopg.Connection, manifest: dict) -> int:
+def publish(conn: psycopg.Connection, manifest: dict, source_commit: str, approval_pr: int) -> int:
     manifest = validate_manifest(manifest)
     with conn.transaction():
         row = conn.execute(
-            "INSERT INTO content.version (digest_sha256, manifest) VALUES (%s, %s) RETURNING id",
-            (manifest_digest(manifest), Jsonb(manifest)),
+            "INSERT INTO content.version "
+            "(manifest_version, source_commit, approval_pr, digest_sha256, manifest) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+            (manifest["manifest_version"], source_commit, approval_pr,
+             manifest_digest(manifest), Jsonb(manifest)),
         ).fetchone()
         assert row is not None
         version_id = row[0]
@@ -124,12 +128,69 @@ def reset_student(conn: psycopg.Connection, username: str) -> str:
     return password
 
 
+def _output(argv: list[str], cwd: Path) -> str:
+    return subprocess.run(
+        argv, cwd=cwd, capture_output=True, text=True, check=True, timeout=30,
+    ).stdout.strip()
+
+
+def _latest_approved_reviewer(reviews: list[dict], author: str, head_commit: str) -> str | None:
+    latest: dict[str, dict] = {}
+    for review in reviews:
+        login = review.get("user", {}).get("login")
+        if login and review.get("submitted_at"):
+            if login not in latest or review["submitted_at"] > latest[login]["submitted_at"]:
+                latest[login] = review
+    for login, review in latest.items():
+        if (login != author and review.get("state") == "APPROVED"
+                and review.get("commit_id") == head_commit):
+            return login
+    return None
+
+
+def verify_approved_source(path: Path, commit: str, repository: str) -> int:
+    """Require an unchanged manifest from a merged, cross-reviewed PR."""
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("source commit must be a full 40-character SHA")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        raise ValueError("repository must be OWNER/REPO")
+    path = path.resolve(strict=True)
+    root = Path(_output(["git", "rev-parse", "--show-toplevel"], path.parent)).resolve()
+    relative = path.relative_to(root).as_posix()
+    if _output(["git", "status", "--porcelain", "--", relative], root):
+        raise ValueError("manifest has uncommitted changes")
+    blob = subprocess.run(
+        ["git", "show", f"{commit}:{relative}"], cwd=root,
+        capture_output=True, check=True, timeout=30,
+    ).stdout
+    if blob != path.read_bytes():
+        raise ValueError("manifest differs from the approved commit")
+    subprocess.run(
+        ["git", "merge-base", "--is-ancestor", commit, "origin/main"],
+        cwd=root, capture_output=True, check=True, timeout=30,
+    )
+    pulls = json.loads(_output(["gh", "api", f"repos/{repository}/commits/{commit}/pulls"], root))
+    for pull in pulls:
+        if pull.get("merged_at") is None or pull.get("base", {}).get("ref") != "main":
+            continue
+        number = pull["number"]
+        reviews = json.loads(_output(["gh", "api", f"repos/{repository}/pulls/{number}/reviews"], root))
+        reviewer = _latest_approved_reviewer(
+            reviews, pull.get("user", {}).get("login", ""), pull["head"]["sha"],
+        )
+        if reviewer:
+            return number
+    raise ValueError("source commit needs a merged PR approved by another reviewer")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="EClever local Administrator commands")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("migrate")
-    publication = commands.add_parser("publish")
+    publication = commands.add_parser("publish-content")
     publication.add_argument("manifest", type=Path)
+    publication.add_argument("--commit", required=True)
+    publication.add_argument("--repository", default="Yertugan06/eclever")
     teacher = commands.add_parser("create-teacher")
     teacher.add_argument("username")
     reset = commands.add_parser("reset-student")
@@ -140,10 +201,11 @@ def main(argv: list[str] | None = None) -> int:
         migrate(conn)
         if args.command == "migrate":
             print("Migration 1 applied")
-        elif args.command == "publish":
+        elif args.command == "publish-content":
+            approval_pr = verify_approved_source(args.manifest, args.commit, args.repository)
             manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
-            version_id = publish(conn, manifest)
-            print(f"Published Content Version {version_id}")
+            version_id = publish(conn, manifest, args.commit, approval_pr)
+            print(f"Published Content Version {version_id} from {args.commit} (PR #{approval_pr})")
         elif args.command == "create-teacher":
             password = create_teacher(conn, args.username)
             print(f"Teacher username: {args.username}\nInitial credential: {password}")

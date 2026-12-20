@@ -33,6 +33,7 @@ def test_starter_is_complete_and_reference_passes(starter):
     lambda m: m["sections"][0]["skills"][0].update(prerequisites=["missing-skill"]),
     lambda m: m["sections"][0]["skills"][0].update(prerequisites=["print-text"]),
     lambda m: m["sections"][0]["skills"][0].pop("worked_example"),
+    lambda m: m["sections"][0]["skills"][0]["exercises"][0].pop("fallback_hint_ru"),
     lambda m: m["sections"][0]["skills"][0]["exercises"][1].update(kind="predict"),
 ])
 def test_incomplete_or_invalid_content_is_rejected(starter, change):
