@@ -60,3 +60,20 @@ action UUID, returns Russian correct/incorrect feedback with actual output,
 and atomically stores one `prediction_checked` Learning Event. Exact action
 retries return the stored result; changed reuse conflicts. Predict creates no
 Run, Submission or mastery evidence.
+
+## Code checks (ECL-41)
+
+`POST /student/contexts/{id}/runs` checks visible Test Cases; `POST
+/student/contexts/{id}/submissions` checks visible and hidden cases. Both use
+the internal runner service configured with `RUNNER_URL` and
+`RUNNER_SERVICE_TOKEN`. The runner receives only code and stdin, not expected
+outputs or account information. The backend stores a Check and typed Learning
+Event; Submit also stores a Submission and one unestimated primary-Skill
+observation unless its normalized code duplicates an earlier Submission in
+the same Context. The API returns only visible case details and a hidden
+failure count. `runner_busy` leaves the action ID unused for retry.
+
+The runner service uses Docker's `runsc` runtime with one-use containers. See
+[`runner/README.md`](../runner/README.md). The actual gVisor containment gate
+on Yertugan's selected host remains ECL-40; API tests use a fake runner and
+are not isolation evidence.
