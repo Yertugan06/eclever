@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import ast
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -14,7 +16,7 @@ from uuid import uuid4
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 import psycopg
 from psycopg.rows import dict_row
@@ -230,9 +232,14 @@ def class_roster(class_id: UUID, account: User, conn: Db):
     teacher(account)
     own_class(conn, class_id, account["id"])
     rows = conn.execute(
-        "SELECT a.id, a.username, s.display_name FROM identity.student s "
+        "SELECT a.id, a.username, s.display_name, "
+        "count(sub.check_id) FILTER (WHERE sub.submitted_at >= now() - interval '7 days') "
+        "AS recent_submission_count, max(sub.submitted_at) AS latest_submission_at "
+        "FROM identity.student s "
         "JOIN identity.account a ON a.id = s.account_id "
-        "WHERE s.class_id = %s ORDER BY s.display_name, a.username",
+        "LEFT JOIN submissions.submission sub ON sub.student_id = s.account_id "
+        "WHERE s.class_id = %s GROUP BY a.id, a.username, s.display_name "
+        "ORDER BY s.display_name, a.username",
         (class_id,),
     ).fetchall()
     return {"students": rows}
@@ -622,3 +629,65 @@ def run_code(context_id: UUID, body: CodeBody, account: WriteUser, conn: Db):
 @app.post("/student/contexts/{context_id}/submissions")
 def submit_code(context_id: UUID, body: CodeBody, account: WriteUser, conn: Db):
     return code_check(context_id, body, account, conn, "submit")
+
+
+def encode_submission_cursor(submitted_at: datetime, check_id: UUID) -> str:
+    raw = json.dumps({"at": submitted_at.isoformat(), "id": str(check_id)}, separators=(",", ":"))
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def decode_submission_cursor(cursor: str) -> tuple[datetime, UUID]:
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        value = json.loads(raw)
+        at = datetime.fromisoformat(value["at"])
+        if at.tzinfo is None:
+            raise ValueError("cursor time needs a timezone")
+        return at, UUID(value["id"])
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError, binascii.Error):
+        raise HTTPException(422, "Invalid pagination cursor") from None
+
+
+@app.get("/classes/{class_id}/students/{student_id}/submissions")
+def teacher_submissions(class_id: UUID, student_id: UUID, account: User, conn: Db,
+                        limit: int = Query(default=20, ge=1, le=50), cursor: str | None = None):
+    teacher(account)
+    own_class(conn, class_id, account["id"])
+    belongs = conn.execute(
+        "SELECT 1 FROM identity.student WHERE account_id = %s AND class_id = %s",
+        (student_id, class_id),
+    ).fetchone()
+    if not belongs:
+        raise HTTPException(404, "Student not found in Class")
+    params: list = [student_id, class_id]
+    statement = (
+        "SELECT s.check_id, s.context_id, s.submitted_at, s.duplicate_of, "
+        "c.code, c.passed, c.response, x.exercise_key, x.content_version_id "
+        "FROM submissions.submission s JOIN submissions.code_check c ON c.id = s.check_id "
+        "JOIN submissions.exercise_context x ON x.id = s.context_id "
+        "WHERE s.student_id = %s AND x.class_id = %s "
+    )
+    if cursor:
+        at, check_id = decode_submission_cursor(cursor)
+        statement += "AND (s.submitted_at, s.check_id) < (%s, %s) "
+        params.extend((at, check_id))
+    statement += "ORDER BY s.submitted_at DESC, s.check_id DESC LIMIT %s"
+    params.append(limit + 1)
+    rows = conn.execute(statement, params).fetchall()
+    page = rows[:limit]
+    items = []
+    for row in page:
+        visible = row["response"]["visible_cases"]
+        items.append({
+            "check_id": row["check_id"], "context_id": row["context_id"],
+            "exercise_key": row["exercise_key"], "content_version_id": row["content_version_id"],
+            "submitted_at": row["submitted_at"], "code": row["code"],
+            "passed": row["passed"], "duplicate": row["duplicate_of"] is not None,
+            "visible_case_count": len(visible),
+            "visible_passed_count": sum(bool(case["passed"]) for case in visible),
+            "hidden_failure_count": row["response"]["hidden_failure_count"],
+        })
+    next_cursor = None
+    if len(rows) > limit and page:
+        next_cursor = encode_submission_cursor(page[-1]["submitted_at"], page[-1]["check_id"])
+    return {"submissions": items, "next_cursor": next_cursor}
