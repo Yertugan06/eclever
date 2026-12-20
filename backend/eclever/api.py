@@ -358,3 +358,115 @@ def student_exercise(exercise_key: str, account: User, conn: Db):
         (exercise["version_id"], exercise_key),
     ).fetchall()
     return {**exercise, "visible_test_cases": visible}
+
+
+def own_context(conn: psycopg.Connection, context_id: UUID, student_id: UUID) -> dict:
+    row = conn.execute(
+        "SELECT c.id, c.class_id, c.content_version_id, c.exercise_key, c.kind, "
+        "c.opened_at, c.expires_at, e.kind AS exercise_kind, e.expected_output "
+        "FROM submissions.exercise_context c JOIN content.exercise e "
+        "ON e.version_id = c.content_version_id AND e.key = c.exercise_key "
+        "WHERE c.id = %s AND c.student_id = %s",
+        (context_id, student_id),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Exercise Context not found")
+    return row
+
+
+@app.post("/student/exercises/{exercise_key}/contexts")
+def open_context(exercise_key: str, account: WriteUser, conn: Db):
+    student(account)
+    exercise = student_exercise(exercise_key, account, conn)
+    own = own_student(conn, account["id"])
+    existing = conn.execute(
+        "SELECT id, opened_at, expires_at FROM submissions.exercise_context "
+        "WHERE student_id = %s AND content_version_id = %s AND exercise_key = %s "
+        "AND kind = 'ordinary' AND expires_at > now() "
+        "ORDER BY opened_at DESC LIMIT 1",
+        (account["id"], own["content_version_id"], exercise_key),
+    ).fetchone()
+    if existing:
+        return {"id": existing["id"], "exercise_key": exercise_key,
+                "opened_at": existing["opened_at"], "expires_at": existing["expires_at"]}
+    row = conn.execute(
+        "INSERT INTO submissions.exercise_context "
+        "(student_id, class_id, content_version_id, exercise_key, kind, expires_at) "
+        "VALUES (%s, %s, %s, %s, 'ordinary', now() + interval '14 days') "
+        "RETURNING id, opened_at, expires_at",
+        (account["id"], own["class_id"], exercise["version_id"], exercise_key),
+    ).fetchone()
+    return {"id": row["id"], "exercise_key": exercise_key,
+            "opened_at": row["opened_at"], "expires_at": row["expires_at"]}
+
+
+@app.get("/student/contexts/{context_id}")
+def read_context(context_id: UUID, account: User, conn: Db):
+    student(account)
+    context = own_context(conn, context_id, account["id"])
+    if context["expires_at"] <= datetime.now(timezone.utc):
+        raise HTTPException(410, "Exercise Context expired")
+    return {key: context[key] for key in
+            ("id", "exercise_key", "kind", "opened_at", "expires_at", "content_version_id")}
+
+
+class PredictionBody(BaseModel):
+    action_id: UUID
+    answer: str = Field(max_length=65536)
+
+
+def comparable_output(value: str) -> str:
+    return value.replace("\r\n", "\n").rstrip("\n")
+
+
+@app.post("/student/contexts/{context_id}/prediction-checks")
+def check_prediction(context_id: UUID, body: PredictionBody, account: WriteUser, conn: Db):
+    student(account)
+    prior = conn.execute(
+        "SELECT context_id, answer, response FROM submissions.prediction_check "
+        "WHERE student_id = %s AND action_id = %s",
+        (account["id"], body.action_id),
+    ).fetchone()
+    if prior:
+        if prior["context_id"] == context_id and prior["answer"] == body.answer:
+            return prior["response"]
+        raise HTTPException(409, "Action ID reused with changed payload")
+    context = own_context(conn, context_id, account["id"])
+    if context["exercise_kind"] != "predict":
+        raise HTTPException(409, "Prediction requires a Predict Exercise")
+    if context["expires_at"] <= datetime.now(timezone.utc):
+        raise HTTPException(410, "Exercise Context expired")
+    actual = context["expected_output"]
+    correct = comparable_output(body.answer) == comparable_output(actual)
+    result = {
+        "context_id": str(context_id), "action_id": str(body.action_id),
+        "correct": correct, "actual_output": actual,
+        "feedback_ru": "Верно! Вывод совпадает." if correct else "Пока не совпало. Сравни свой ответ с выводом программы.",
+    }
+    with conn.transaction():
+        inserted = conn.execute(
+            "INSERT INTO submissions.prediction_check "
+            "(student_id, action_id, context_id, answer, correct, actual_output, response) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING action_id",
+            (account["id"], body.action_id, context_id, body.answer, correct, actual, Jsonb(result)),
+        ).fetchone()
+        if not inserted:
+            other = conn.execute(
+                "SELECT context_id, answer, response FROM submissions.prediction_check "
+                "WHERE student_id = %s AND action_id = %s",
+                (account["id"], body.action_id),
+            ).fetchone()
+            if other["context_id"] == context_id and other["answer"] == body.answer:
+                return other["response"]
+            raise HTTPException(409, "Action ID reused with changed payload")
+        event = conn.execute(
+            "INSERT INTO learning_analytics.event "
+            "(student_id, class_id, content_version_id, event_type, action_id, payload) "
+            "VALUES (%s, %s, %s, 'prediction_checked', %s, %s) "
+            "ON CONFLICT DO NOTHING RETURNING id",
+            (account["id"], context["class_id"], context["content_version_id"],
+             body.action_id, Jsonb({"context_id": str(context_id), "correct": correct})),
+        ).fetchone()
+        if not event:
+            raise HTTPException(409, "Action ID already used for another action")
+    return result
