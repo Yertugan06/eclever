@@ -1,8 +1,9 @@
 # ECL-40: gVisor host gate
 
-Run this on the selected Kazakhstan Linux demo host. Start with a self-managed
-Docker Engine inside WSL2; use a Linux VM if gVisor cannot work there. This
-script refuses macOS and a Docker Engine without the `runsc` runtime.
+Run this on Yertugan's selected demo machine in Kazakhstan, using its Linux
+environment. Start with a self-managed Docker Engine inside WSL2; use a Linux
+VM on the same machine if gVisor cannot work there. This script refuses macOS
+and a Docker Engine without the `runsc` runtime. Use synthetic programs only.
 
 1. Install Docker Engine and gVisor `runsc`, then register `runsc` as a Docker
    runtime and restart Docker. Follow the [gVisor installation guide](https://gvisor.dev/docs/user_guide/install/)
