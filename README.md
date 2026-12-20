@@ -16,7 +16,11 @@ The intended outcomes are a working Python practice platform, a curriculum-mappe
 - **Ruslan Tsoy:** backend engineering and code runner.
 - **Supervisor:** Aliya D. Katyetova (Катьетова А.Д.; Latin spelling to confirm).
 
-This repository is in the **pre-defense 1 design stage** as of 22 October 2026. It contains documents, diagrams and an interactive HTML mockup; there is **no runnable EClever application or automated test suite yet**. Document task ownership and review status are in [project management](docs/project-management.md).
+The repository started with the pre-defense 1 design package. Phase 1 backend
+implementation now begins in [`backend/`](backend/README.md), with operator CLI,
+PostgreSQL migration and automated checks. The browser journeys and runner are
+separate follow-up tasks. Document task ownership and review status are in
+[project management](docs/project-management.md).
 
 The Core release covers a teacher-led Russian-language Python course, generated Student accounts, safe code checking, mastery estimation, adaptive recommendations, graduated checked Hints, dashboards and technical evaluation. A school pilot, Kazakh-language experience and Teacher Exercise authoring are contingent extensions. Voice, mascot, computer vision, DKT, generated Exercises and a durable runner queue are future work. See [scope tiers](docs/proposal.md#scope).
 
@@ -42,6 +46,6 @@ The planned client is React + TypeScript with Monaco. The backend is a FastAPI m
 
 ## Repository and working with this draft
 
-`docs/` holds the committee package, `docs/diagrams/` has editable JSON sources and standalone SVG exports, and `docs/prototype/` has a static interactive mockup. `approximate.md` is the earlier technical scope and [the original review draft](docs/research/original-literature-review.docx) is preserved. The prototype can be opened directly in a desktop browser; it uses example data and does not contact a backend. Regenerate diagrams with `python3 docs/diagrams/render.py` (Python standard library only). Application setup, execution and tests will be documented when implementation starts. No credentials or Student personal data belong in the repository.
+`docs/` holds the committee package, `docs/diagrams/` has editable JSON sources and standalone SVG exports, and `docs/prototype/` has a static interactive mockup. `approximate.md` is the earlier technical scope and [the original review draft](docs/research/original-literature-review.docx) is preserved. The prototype can be opened directly in a desktop browser; it uses example data and does not contact a backend. Regenerate diagrams with `python3 docs/diagrams/render.py` (Python standard library only). Backend setup and tests are documented in [backend/README.md](backend/README.md). No credentials or Student personal data belong in the repository.
 
 The planned workflow is one branch per YouTrack task (`DEMO-<number>-short-name` after issue creation), a descriptive task-ID commit, and a PR reviewed by the other student. The exact submitted revision will be tagged `pre-defense-1` after review; the [submission record](docs/submissions/pre-defense-1.md) shows what is still pending.
