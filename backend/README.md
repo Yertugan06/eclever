@@ -77,3 +77,13 @@ The runner service uses Docker's `runsc` runtime with one-use containers. See
 [`runner/README.md`](../runner/README.md). The actual gVisor containment gate
 on Yertugan's selected host remains ECL-40; API tests use a fake runner and
 are not isolation evidence.
+
+## Teacher read view (ECL-42)
+
+`GET /classes/{class_id}/roster` includes each Student's Submission count for
+the last seven days and most recent Submission time. `GET
+/classes/{class_id}/students/{student_id}/submissions` returns newest-first
+pages of stored Submission code, result, Context/Exercise/version references,
+duplicate marker and bounded visible/hidden counts. It never returns hidden
+Test Case inputs, expected outputs or detailed results. Only that Class's
+Teacher can read it; there is no editing or grading route.
