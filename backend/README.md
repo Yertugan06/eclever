@@ -49,3 +49,14 @@ batches, section opening, Student home/Exercise/Worked Example reads and a
 typed Worked Example view event. Reads do not create events. This is an API
 draft from the ECL-38 acceptance criteria; endpoint names and response schemas
 must be checked against the dated Phase 1 YouTrack attachment before merging.
+
+## Predict checks (ECL-39)
+
+`POST /student/exercises/{key}/contexts` opens or resumes an ordinary Context
+for the signed-in Student. Its 14-day expiry is fixed when it opens. GET
+`/student/contexts/{id}` reads it without extending expiry or creating events.
+`POST /student/contexts/{id}/prediction-checks` accepts a typed answer and an
+action UUID, returns Russian correct/incorrect feedback with actual output,
+and atomically stores one `prediction_checked` Learning Event. Exact action
+retries return the stored result; changed reuse conflicts. Predict creates no
+Run, Submission or mastery evidence.
