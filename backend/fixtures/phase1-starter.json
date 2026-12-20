@@ -1,0 +1,47 @@
+{
+  "manifest_version": "phase1-starter-2026-12-20",
+  "sections": [
+    {
+      "key": "python-output",
+      "title_ru": "Первые программы на Python",
+      "skills": [
+        {
+          "key": "print-text",
+          "title_ru": "Выводить текст с помощью print",
+          "prerequisites": [],
+          "worked_example": {
+            "code": "print('Привет, мир!')\n",
+            "steps_ru": [
+              "Функция print выводит текст на экран.",
+              "Текст внутри кавычек появится в выводе программы."
+            ]
+          },
+          "exercises": [
+            {
+              "key": "predict-greeting",
+              "kind": "predict",
+              "difficulty": 1,
+              "prompt_ru": "Какой текст выведет программа?",
+              "fallback_hint_ru": "Посмотри на текст внутри кавычек в вызове print.",
+              "starter_code": "print('Привет!')\n",
+              "expected_output": "Привет!\n"
+            },
+            {
+              "key": "write-echo",
+              "kind": "write",
+              "difficulty": 1,
+              "prompt_ru": "Прочитай строку и выведи её без изменений.",
+              "fallback_hint_ru": "Функция input читает строку, а print выводит её.",
+              "starter_code": "",
+              "reference_solution": "print(input())\n",
+              "test_cases": [
+                {"visible": true, "stdin": "кот\n", "expected_output": "кот\n"},
+                {"visible": false, "stdin": "Python\n", "expected_output": "Python\n"}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
