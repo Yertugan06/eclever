@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import ast
 import hashlib
 import json
 import os
 import secrets
 from typing import Annotated
 from uuid import UUID
+from uuid import uuid4
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
@@ -17,6 +19,8 @@ from pydantic import BaseModel, Field
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+
+from eclever.runner_client import RunnerBusy, RunnerUnavailable, evaluate_cases
 
 
 app = FastAPI(title="EClever Phase 1 API", version="0.1.0")
@@ -470,3 +474,151 @@ def check_prediction(context_id: UUID, body: PredictionBody, account: WriteUser,
         if not event:
             raise HTTPException(409, "Action ID already used for another action")
     return result
+
+
+class CodeBody(BaseModel):
+    action_id: UUID
+    code: str = Field(max_length=65536)
+    active_seconds: int = Field(ge=0, le=3600)
+
+
+def normalized_code_sha256(code: str) -> str:
+    try:
+        normalized = ast.dump(ast.parse(code), include_attributes=False)
+    except SyntaxError:
+        normalized = code.replace("\r\n", "\n").strip()
+    return digest(normalized)
+
+
+def code_check(context_id: UUID, body: CodeBody, account: dict,
+               conn: psycopg.Connection, kind: str) -> dict:
+    student(account)
+    request_hash = digest(json.dumps(
+        {"context_id": str(context_id), "kind": kind, **body.model_dump(mode="json")},
+        sort_keys=True, separators=(",", ":"),
+    ))
+    prior = conn.execute(
+        "SELECT request_sha256, response FROM submissions.code_check "
+        "WHERE student_id = %s AND action_id = %s",
+        (account["id"], body.action_id),
+    ).fetchone()
+    if prior:
+        if prior["request_sha256"] == request_hash:
+            return prior["response"]
+        raise HTTPException(409, "Action ID reused with changed payload")
+    used = conn.execute(
+        "SELECT 1 FROM learning_analytics.event WHERE student_id = %s AND action_id = %s",
+        (account["id"], body.action_id),
+    ).fetchone()
+    if used:
+        raise HTTPException(409, "Action ID already used")
+    context = own_context(conn, context_id, account["id"])
+    if context["exercise_kind"] == "predict" or context["kind"] != "ordinary":
+        raise HTTPException(409, "Code check requires an ordinary code Exercise")
+    if context["expires_at"] <= datetime.now(timezone.utc):
+        raise HTTPException(410, "Exercise Context expired")
+    cases = conn.execute(
+        "SELECT case_no, visible, stdin, expected_output FROM content.test_case "
+        "WHERE version_id = %s AND exercise_key = %s "
+        + ("AND visible = true " if kind == "run" else "") + "ORDER BY case_no",
+        (context["content_version_id"], context["exercise_key"]),
+    ).fetchall()
+    if not cases:
+        raise HTTPException(409, "Exercise has no eligible Test Cases")
+    try:
+        outcomes = evaluate_cases(body.code, cases)
+    except RunnerBusy:
+        raise HTTPException(503, "runner_busy") from None
+    except RunnerUnavailable:
+        raise HTTPException(503, "runner_unavailable") from None
+    visible = [
+        {"case_no": case["case_no"], "stdin": case["stdin"],
+         "expected_output": case["expected_output"], "actual_output": case["actual_output"],
+         "passed": case["passed"]}
+        for case in outcomes if case["visible"]
+    ]
+    hidden_failures = sum(not case["passed"] for case in outcomes if not case["visible"])
+    failure = next((case for case in outcomes if case["visible"] and not case["passed"]), None)
+    passed = all(case["passed"] for case in outcomes)
+    check_id = uuid4()
+    code_hash = normalized_code_sha256(body.code)
+    with conn.transaction():
+        conn.execute("SELECT id FROM submissions.exercise_context WHERE id = %s FOR UPDATE", (context_id,))
+        duplicate_of = None
+        if kind == "submit":
+            duplicate = conn.execute(
+                "SELECT check_id FROM submissions.submission "
+                "WHERE context_id = %s AND normalized_code_sha256 = %s "
+                "AND duplicate_of IS NULL ORDER BY submitted_at LIMIT 1 FOR UPDATE",
+                (context_id, code_hash),
+            ).fetchone()
+            duplicate_of = duplicate["check_id"] if duplicate else None
+        result = {
+            "check_id": str(check_id), "context_id": str(context_id), "kind": kind,
+            "passed": passed, "visible_cases": visible,
+            "hidden_failure_count": hidden_failures,
+            "error_text": failure["error_text"] if failure else "",
+            "explanation_ru": (failure["explanation_ru"] if failure else
+                               "Не все скрытые проверки пройдены. Проверь особые случаи."
+                               if hidden_failures else "Все проверки пройдены."),
+            "duplicate": duplicate_of is not None if kind == "submit" else None,
+            "active_seconds": body.active_seconds,
+        }
+        inserted = conn.execute(
+            "INSERT INTO submissions.code_check "
+            "(id, student_id, context_id, action_id, kind, code, normalized_code_sha256, "
+            "request_sha256, active_seconds, passed, response) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+            "ON CONFLICT DO NOTHING RETURNING id",
+            (check_id, account["id"], context_id, body.action_id, kind, body.code,
+             code_hash, request_hash, body.active_seconds, passed, Jsonb(result)),
+        ).fetchone()
+        if not inserted:
+            other = conn.execute(
+                "SELECT request_sha256, response FROM submissions.code_check "
+                "WHERE student_id = %s AND action_id = %s",
+                (account["id"], body.action_id),
+            ).fetchone()
+            if other and other["request_sha256"] == request_hash:
+                return other["response"]
+            raise HTTPException(409, "Action ID reused with changed payload")
+        if kind == "submit":
+            conn.execute(
+                "INSERT INTO submissions.submission "
+                "(check_id, student_id, context_id, normalized_code_sha256, duplicate_of) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (check_id, account["id"], context_id, code_hash, duplicate_of),
+            )
+            if duplicate_of is None:
+                skill = conn.execute(
+                    "SELECT skill_key FROM content.exercise WHERE version_id = %s AND key = %s",
+                    (context["content_version_id"], context["exercise_key"]),
+                ).fetchone()["skill_key"]
+                conn.execute(
+                    "INSERT INTO knowledge.observation "
+                    "(submission_check_id, student_id, content_version_id, primary_skill_key) "
+                    "VALUES (%s, %s, %s, %s)",
+                    (check_id, account["id"], context["content_version_id"], skill),
+                )
+        event = conn.execute(
+            "INSERT INTO learning_analytics.event "
+            "(student_id, class_id, content_version_id, event_type, action_id, payload) "
+            "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING id",
+            (account["id"], context["class_id"], context["content_version_id"],
+             "run_completed" if kind == "run" else "submission_completed", body.action_id,
+             Jsonb({"check_id": str(check_id), "passed": passed,
+                    "duplicate": duplicate_of is not None if kind == "submit" else None})),
+        ).fetchone()
+        if not event:
+            raise HTTPException(409, "Action ID already used")
+    return result
+
+
+@app.post("/student/contexts/{context_id}/runs")
+def run_code(context_id: UUID, body: CodeBody, account: WriteUser, conn: Db):
+    return code_check(context_id, body, account, conn, "run")
+
+
+@app.post("/student/contexts/{context_id}/submissions")
+def submit_code(context_id: UUID, body: CodeBody, account: WriteUser, conn: Db):
+    return code_check(context_id, body, account, conn, "submit")
