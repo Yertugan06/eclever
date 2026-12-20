@@ -1,0 +1,22 @@
+name: Runner host gate tooling
+
+on:
+  push:
+    paths:
+      - "runner/**"
+      - ".github/workflows/runner-gate.yml"
+  pull_request:
+    paths:
+      - "runner/**"
+      - ".github/workflows/runner-gate.yml"
+
+jobs:
+  tooling:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check sandbox configuration and case inventory
+        run: python -B -m unittest discover -s runner -p 'test_*.py' -v
