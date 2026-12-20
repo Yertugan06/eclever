@@ -31,3 +31,21 @@ project members must review it before a shared demo publication. The later
 Backend CI runs the content, credential and PostgreSQL persistence checks on
 each pull request. Locally, set `TEST_DATABASE_URL` to a disposable PostgreSQL
 database and run `python -m pytest backend/tests -q`.
+
+## Draft Phase 1 API (ECL-38)
+
+Run `uvicorn eclever.api:app --reload` from an installed backend. Set
+`DATABASE_URL` and `APP_ORIGIN` (default: `http://localhost:5173`). FastAPI
+exposes its current OpenAPI draft at `/openapi.json`.
+
+The API uses a 12-hour opaque, HttpOnly, SameSite=Strict session cookie. Write
+requests require an exact `Origin` and `X-CSRF-Token` returned by sign-in;
+HTTPS origins receive a Secure cookie. The roster API accepts browser-generated
+temporary passwords, stores only Argon2id hashes, and returns usernames without
+passwords. The web client must retain passwords locally for retry/printing.
+
+Routes currently cover Teacher sign-in, Class creation, consent-backed roster
+batches, section opening, Student home/Exercise/Worked Example reads and a
+typed Worked Example view event. Reads do not create events. This is an API
+draft from the ECL-38 acceptance criteria; endpoint names and response schemas
+must be checked against the dated Phase 1 YouTrack attachment before merging.

@@ -1,0 +1,360 @@
+"""Phase 1 Teacher/Class/Student delivery routes (draft contract for review)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+import secrets
+from typing import Annotated
+from uuid import UUID
+
+from argon2 import PasswordHasher
+from argon2.exceptions import VerificationError
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+
+app = FastAPI(title="EClever Phase 1 API", version="0.1.0")
+COOKIE = "eclever_session"
+HASHER = PasswordHasher()
+
+
+def digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def origin() -> str:
+    return os.environ.get("APP_ORIGIN", "http://localhost:5173")
+
+
+def require_origin(request: Request) -> None:
+    if request.headers.get("origin") != origin():
+        raise HTTPException(403, "Origin not allowed")
+
+
+def database():
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn:
+        raise RuntimeError("DATABASE_URL is required")
+    with psycopg.connect(dsn, row_factory=dict_row) as conn:
+        yield conn
+
+
+Db = Annotated[psycopg.Connection, Depends(database)]
+
+
+def user(request: Request, conn: Db) -> dict:
+    token = request.cookies.get(COOKIE)
+    if not token:
+        raise HTTPException(401, "Sign in required")
+    row = conn.execute(
+        "SELECT a.id, a.username, a.role, s.csrf_sha256 FROM identity.session s "
+        "JOIN identity.account a ON a.id = s.account_id "
+        "WHERE s.token_sha256 = %s AND s.expires_at > now()",
+        (digest(token),),
+    ).fetchone()
+    if not row:
+        raise HTTPException(401, "Session expired")
+    return row
+
+
+User = Annotated[dict, Depends(user)]
+
+
+def write_user(request: Request, account: User, x_csrf_token: Annotated[str | None, Header()] = None) -> dict:
+    require_origin(request)
+    if not x_csrf_token or not secrets.compare_digest(digest(x_csrf_token), account["csrf_sha256"]):
+        raise HTTPException(403, "CSRF token required")
+    return account
+
+
+WriteUser = Annotated[dict, Depends(write_user)]
+
+
+def teacher(account: dict) -> None:
+    if account["role"] != "teacher":
+        raise HTTPException(403, "Teacher role required")
+
+
+def student(account: dict) -> None:
+    if account["role"] != "student":
+        raise HTTPException(403, "Student role required")
+
+
+class LoginBody(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/auth/login")
+def login(body: LoginBody, request: Request, response: Response, conn: Db):
+    require_origin(request)
+    account = conn.execute(
+        "SELECT id, username, role, password_hash FROM identity.account WHERE username = %s",
+        (body.username,),
+    ).fetchone()
+    try:
+        if account is None or not HASHER.verify(account["password_hash"], body.password):
+            raise HTTPException(401, "Invalid credentials")
+    except VerificationError:
+        raise HTTPException(401, "Invalid credentials") from None
+    token = secrets.token_urlsafe(32)
+    csrf = secrets.token_urlsafe(32)
+    conn.execute(
+        "INSERT INTO identity.session (token_sha256, csrf_sha256, account_id, expires_at) "
+        "VALUES (%s, %s, %s, %s)",
+        (digest(token), digest(csrf), account["id"], datetime.now(timezone.utc) + timedelta(hours=12)),
+    )
+    response.set_cookie(
+        COOKIE, token, httponly=True, secure=origin().startswith("https://"),
+        samesite="strict", max_age=12 * 60 * 60, path="/",
+    )
+    return {"role": account["role"], "username": account["username"], "csrf_token": csrf}
+
+
+@app.post("/auth/logout", status_code=204)
+def logout(request: Request, response: Response, account: WriteUser, conn: Db):
+    conn.execute("DELETE FROM identity.session WHERE token_sha256 = %s", (digest(request.cookies[COOKIE]),))
+    response.delete_cookie(COOKIE, path="/")
+
+
+class ClassBody(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+@app.post("/classes", status_code=201)
+def create_class(body: ClassBody, account: WriteUser, conn: Db):
+    teacher(account)
+    version = conn.execute(
+        "SELECT id FROM content.version WHERE published_at IS NOT NULL "
+        "ORDER BY published_at DESC, id DESC LIMIT 1"
+    ).fetchone()
+    if not version:
+        raise HTTPException(409, "No published Content Version")
+    row = conn.execute(
+        "INSERT INTO identity.class (teacher_id, content_version_id, name) "
+        "VALUES (%s, %s, %s) RETURNING id, content_version_id, name",
+        (account["id"], version["id"], body.name.strip()),
+    ).fetchone()
+    return row
+
+
+def own_class(conn: psycopg.Connection, class_id: UUID, teacher_id: UUID) -> dict:
+    row = conn.execute(
+        "SELECT id, name, content_version_id FROM identity.class "
+        "WHERE id = %s AND teacher_id = %s",
+        (class_id, teacher_id),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Class not found")
+    return row
+
+
+class RosterStudent(BaseModel):
+    display_name: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=16, max_length=200)
+
+
+class RosterBody(BaseModel):
+    client_key: UUID
+    consent_confirmed: bool
+    consent_statement: str = Field(min_length=1, max_length=500)
+    students: list[RosterStudent] = Field(min_length=1, max_length=40)
+
+
+@app.post("/classes/{class_id}/roster-batches", status_code=201)
+def add_roster(class_id: UUID, body: RosterBody, account: WriteUser, conn: Db):
+    teacher(account)
+    own_class(conn, class_id, account["id"])
+    if not body.consent_confirmed:
+        raise HTTPException(422, "Consent Confirmation required")
+    if any(not name.display_name.strip() for name in body.students):
+        raise HTTPException(422, "Student display name required")
+    payload = body.model_dump(mode="json")
+    payload_hash = digest(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    with conn.transaction():
+        inserted = conn.execute(
+            "INSERT INTO identity.roster_batch (class_id, client_key, payload_sha256) "
+            "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING RETURNING client_key",
+            (class_id, body.client_key, payload_hash),
+        ).fetchone()
+        if not inserted:
+            prior = conn.execute(
+                "SELECT payload_sha256, response FROM identity.roster_batch "
+                "WHERE class_id = %s AND client_key = %s FOR UPDATE",
+                (class_id, body.client_key),
+            ).fetchone()
+            if prior["payload_sha256"] != payload_hash or prior["response"] is None:
+                raise HTTPException(409, "Roster client key reused with changed payload")
+            return prior["response"]
+        consent = conn.execute(
+            "INSERT INTO identity.consent_confirmation (class_id, teacher_id, statement) "
+            "VALUES (%s, %s, %s) RETURNING id",
+            (class_id, account["id"], body.consent_statement.strip()),
+        ).fetchone()
+        cards = []
+        for item in body.students:
+            username = "student-" + secrets.token_hex(8)
+            created = conn.execute(
+                "INSERT INTO identity.account (username, password_hash, role) "
+                "VALUES (%s, %s, 'student') RETURNING id",
+                (username, HASHER.hash(item.password)),
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO identity.student "
+                "(account_id, class_id, consent_confirmation_id, display_name) "
+                "VALUES (%s, %s, %s, %s)",
+                (created["id"], class_id, consent["id"], item.display_name.strip()),
+            )
+            cards.append({"username": username, "display_name": item.display_name.strip()})
+        result = {"client_key": str(body.client_key), "students": cards}
+        conn.execute(
+            "UPDATE identity.roster_batch SET consent_confirmation_id = %s, response = %s "
+            "WHERE class_id = %s AND client_key = %s",
+            (consent["id"], Jsonb(result), class_id, body.client_key),
+        )
+        return result
+
+
+@app.get("/classes/{class_id}/roster")
+def class_roster(class_id: UUID, account: User, conn: Db):
+    teacher(account)
+    own_class(conn, class_id, account["id"])
+    rows = conn.execute(
+        "SELECT a.id, a.username, s.display_name FROM identity.student s "
+        "JOIN identity.account a ON a.id = s.account_id "
+        "WHERE s.class_id = %s ORDER BY s.display_name, a.username",
+        (class_id,),
+    ).fetchall()
+    return {"students": rows}
+
+
+@app.post("/classes/{class_id}/sections/{section_key}/open")
+def open_section(class_id: UUID, section_key: str, account: WriteUser, conn: Db):
+    teacher(account)
+    own = own_class(conn, class_id, account["id"])
+    exists = conn.execute(
+        "SELECT 1 FROM content.section WHERE version_id = %s AND key = %s",
+        (own["content_version_id"], section_key),
+    ).fetchone()
+    if not exists:
+        raise HTTPException(404, "Section not found")
+    conn.execute(
+        "INSERT INTO identity.opened_section (class_id, content_version_id, section_key) "
+        "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+        (class_id, own["content_version_id"], section_key),
+    )
+    return {"section_key": section_key, "content_version_id": own["content_version_id"]}
+
+
+def own_student(conn: psycopg.Connection, student_id: UUID) -> dict:
+    row = conn.execute(
+        "SELECT s.class_id, c.content_version_id FROM identity.student s "
+        "JOIN identity.class c ON c.id = s.class_id WHERE s.account_id = %s",
+        (student_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Student not found")
+    return row
+
+
+def eligible_skill(conn: psycopg.Connection, student_id: UUID, skill_key: str) -> dict:
+    own = own_student(conn, student_id)
+    row = conn.execute(
+        "SELECT k.key, k.title_ru, k.section_key, k.version_id "
+        "FROM content.skill k JOIN identity.opened_section o "
+        "ON o.content_version_id = k.version_id AND o.section_key = k.section_key "
+        "WHERE o.class_id = %s AND k.version_id = %s AND k.key = %s "
+        "AND NOT EXISTS (SELECT 1 FROM content.prerequisite p "
+        "WHERE p.version_id = k.version_id AND p.skill_key = k.key)",
+        (own["class_id"], own["content_version_id"], skill_key),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Skill not available")
+    return row
+
+
+@app.get("/student/home")
+def student_home(account: User, conn: Db):
+    student(account)
+    own = own_student(conn, account["id"])
+    rows = conn.execute(
+        "SELECT k.key, k.title_ru, k.section_key FROM content.skill k "
+        "JOIN identity.opened_section o ON o.content_version_id = k.version_id "
+        "AND o.section_key = k.section_key WHERE o.class_id = %s "
+        "AND NOT EXISTS (SELECT 1 FROM content.prerequisite p "
+        "WHERE p.version_id = k.version_id AND p.skill_key = k.key) "
+        "ORDER BY k.section_key, k.key",
+        (own["class_id"],),
+    ).fetchall()
+    return {"content_version_id": own["content_version_id"], "skills": rows}
+
+
+@app.get("/student/skills/{skill_key}/worked-example")
+def worked_example(skill_key: str, account: User, conn: Db):
+    student(account)
+    skill = eligible_skill(conn, account["id"], skill_key)
+    example = conn.execute(
+        "SELECT code, steps_ru FROM content.worked_example "
+        "WHERE version_id = %s AND skill_key = %s",
+        (skill["version_id"], skill_key),
+    ).fetchone()
+    return {"skill_key": skill_key, **example}
+
+
+class ViewBody(BaseModel):
+    action_id: UUID
+
+
+@app.post("/student/skills/{skill_key}/worked-example/views")
+def record_worked_example_view(skill_key: str, body: ViewBody, account: WriteUser, conn: Db):
+    student(account)
+    skill = eligible_skill(conn, account["id"], skill_key)
+    own = own_student(conn, account["id"])
+    payload = {"skill_key": skill_key}
+    with conn.transaction():
+        inserted = conn.execute(
+            "INSERT INTO learning_analytics.event "
+            "(student_id, class_id, content_version_id, event_type, action_id, payload) "
+            "VALUES (%s, %s, %s, 'worked_example_viewed', %s, %s) "
+            "ON CONFLICT DO NOTHING RETURNING id",
+            (account["id"], own["class_id"], skill["version_id"], body.action_id, Jsonb(payload)),
+        ).fetchone()
+        if not inserted:
+            prior = conn.execute(
+                "SELECT event_type, payload FROM learning_analytics.event "
+                "WHERE student_id = %s AND action_id = %s",
+                (account["id"], body.action_id),
+            ).fetchone()
+            if prior["event_type"] != "worked_example_viewed" or prior["payload"] != payload:
+                raise HTTPException(409, "Action ID reused with changed payload")
+    return {"recorded": True, "action_id": body.action_id}
+
+
+@app.get("/student/exercises/{exercise_key}")
+def student_exercise(exercise_key: str, account: User, conn: Db):
+    student(account)
+    own = own_student(conn, account["id"])
+    exercise = conn.execute(
+        "SELECT e.key, e.kind, e.difficulty, e.prompt_ru, e.starter_code, e.skill_key, e.version_id "
+        "FROM content.exercise e JOIN content.skill k ON k.version_id = e.version_id "
+        "AND k.key = e.skill_key JOIN identity.opened_section o "
+        "ON o.content_version_id = k.version_id AND o.section_key = k.section_key "
+        "WHERE o.class_id = %s AND e.version_id = %s AND e.key = %s "
+        "AND NOT EXISTS (SELECT 1 FROM content.prerequisite p "
+        "WHERE p.version_id = k.version_id AND p.skill_key = k.key)",
+        (own["class_id"], own["content_version_id"], exercise_key),
+    ).fetchone()
+    if not exercise:
+        raise HTTPException(404, "Exercise not available")
+    visible = conn.execute(
+        "SELECT case_no, stdin, expected_output FROM content.test_case "
+        "WHERE version_id = %s AND exercise_key = %s AND visible = true ORDER BY case_no",
+        (exercise["version_id"], exercise_key),
+    ).fetchall()
+    return {**exercise, "visible_test_cases": visible}

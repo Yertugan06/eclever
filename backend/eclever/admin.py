@@ -17,7 +17,7 @@ from psycopg.types.json import Jsonb
 from eclever.content import manifest_digest, validate_manifest
 
 
-MIGRATION = Path(__file__).resolve().parent.parent / "migrations" / "001_phase1_foundation.sql"
+MIGRATIONS = sorted((Path(__file__).resolve().parent.parent / "migrations").glob("[0-9][0-9][0-9]_*.sql"))
 USERNAME = re.compile(r"^[a-z][a-z0-9-]{2,63}$")
 
 
@@ -32,10 +32,12 @@ def migrate(conn: psycopg.Connection) -> None:
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(7343901)")
         conn.execute("CREATE TABLE IF NOT EXISTS public.schema_migration (version integer PRIMARY KEY)")
-        found = conn.execute("SELECT 1 FROM public.schema_migration WHERE version = 1").fetchone()
-        if not found:
-            conn.execute(MIGRATION.read_text(encoding="utf-8"))
-            conn.execute("INSERT INTO public.schema_migration (version) VALUES (1)")
+        for migration in MIGRATIONS:
+            version = int(migration.name[:3])
+            found = conn.execute("SELECT 1 FROM public.schema_migration WHERE version = %s", (version,)).fetchone()
+            if not found:
+                conn.execute(migration.read_text(encoding="utf-8"))
+                conn.execute("INSERT INTO public.schema_migration (version) VALUES (%s)", (version,))
 
 
 def publish(conn: psycopg.Connection, manifest: dict, source_commit: str, approval_pr: int) -> int:
@@ -200,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
     with psycopg.connect(database_url()) as conn:
         migrate(conn)
         if args.command == "migrate":
-            print("Migration 1 applied")
+            print("Migrations applied")
         elif args.command == "publish-content":
             approval_pr = verify_approved_source(args.manifest, args.commit, args.repository)
             manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
